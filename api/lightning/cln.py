@@ -38,16 +38,44 @@ MAX_SWAP_AMOUNT = config("MAX_SWAP_AMOUNT", cast=int, default=500000)
 
 class CLNNode:
     os.environ["GRPC_SSL_CIPHER_SUITES"] = "HIGH+ECDSA"
+    _creds = None
+    _creds_pid = None
+    _hold_channel = None
+    _hold_channel_pid = None
+    _node_channel = None
+    _node_channel_pid = None
 
-    # Create the SSL credentials object
-    creds = grpc.ssl_channel_credentials(
-        root_certificates=server_cert,
-        private_key=client_key,
-        certificate_chain=client_cert,
-    )
-    # Create the gRPC channel using the SSL credentials
-    hold_channel = grpc.secure_channel(CLN_GRPC_HOLD_HOST, creds)
-    node_channel = grpc.secure_channel(CLN_GRPC_HOST, creds)
+    @classmethod
+    def get_credentials(cls):
+        pid = os.getpid()
+        if cls._creds is None or cls._creds_pid != pid:
+            cls._creds = grpc.ssl_channel_credentials(
+                root_certificates=server_cert,
+                private_key=client_key,
+                certificate_chain=client_cert,
+            )
+            cls._creds_pid = pid
+        return cls._creds
+
+    @classmethod
+    def get_hold_channel(cls):
+        pid = os.getpid()
+        if cls._hold_channel is None or cls._hold_channel_pid != pid:
+            cls._hold_channel = grpc.secure_channel(
+                CLN_GRPC_HOLD_HOST, cls.get_credentials()
+            )
+            cls._hold_channel_pid = pid
+        return cls._hold_channel
+
+    @classmethod
+    def get_node_channel(cls):
+        pid = os.getpid()
+        if cls._node_channel is None or cls._node_channel_pid != pid:
+            cls._node_channel = grpc.secure_channel(
+                CLN_GRPC_HOST, cls.get_credentials()
+            )
+            cls._node_channel_pid = pid
+        return cls._node_channel
 
     payment_failure_context = {
         -1: "Catchall nonspecific error.",
@@ -62,7 +90,7 @@ class CLNNode:
     @classmethod
     def get_version(cls):
         try:
-            nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+            nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
             request = node_pb2.GetinfoRequest()
             response = nodestub.Getinfo(request)
             return response.version
@@ -73,7 +101,7 @@ class CLNNode:
     @classmethod
     def get_info(cls):
         try:
-            nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+            nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
             request = node_pb2.GetinfoRequest()
             response = nodestub.Getinfo(request)
             return response
@@ -83,7 +111,7 @@ class CLNNode:
     @classmethod
     def newaddress(cls):
         """Only used on tests to fund the regtest node"""
-        nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+        nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
         request = node_pb2.NewaddrRequest()
         response = nodestub.NewAddr(request)
         return response.bech32
@@ -91,7 +119,7 @@ class CLNNode:
     @classmethod
     def decode_payreq(cls, invoice):
         """Decodes a lightning payment request (invoice)"""
-        nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+        nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
         request = node_pb2.DecodeRequest(string=invoice)
         response = nodestub.Decode(request)
         return response
@@ -101,7 +129,7 @@ class CLNNode:
         """Returns estimated fee for onchain payouts"""
         # feerate estimaes work a bit differently in cln see https://lightning.readthedocs.io/lightning-feerates.7.html
         request = node_pb2.FeeratesRequest(style="PERKB")
-        nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+        nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
         response = nodestub.Feerates(request)
 
         # "opening" -> ~12 block target
@@ -117,7 +145,7 @@ class CLNNode:
     def wallet_balance(cls):
         """Returns onchain balance"""
         request = node_pb2.ListfundsRequest()
-        nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+        nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
         response = nodestub.ListFunds(request)
 
         unconfirmed_balance = 0
@@ -151,7 +179,7 @@ class CLNNode:
     def channel_balance(cls):
         """Returns channels balance"""
         request = node_pb2.ListpeerchannelsRequest()
-        nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+        nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
         response = nodestub.ListPeerChannels(request)
 
         local_balance_sat = 0
@@ -215,7 +243,7 @@ class CLNNode:
             # Changing the state to "MEMPO" should be atomic with SendCoins.
             onchainpayment.status = on_mempool_code
             onchainpayment.save(update_fields=["status"])
-            nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+            nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
             response = nodestub.Withdraw(request)
 
             if response.txid:
@@ -234,7 +262,7 @@ class CLNNode:
         request = hold_pb2.HoldInvoiceCancelRequest(
             payment_hash=bytes.fromhex(payment_hash)
         )
-        holdstub = hold_pb2_grpc.HoldStub(cls.hold_channel)
+        holdstub = hold_pb2_grpc.HoldStub(cls.get_hold_channel())
         response = holdstub.HoldInvoiceCancel(request)
 
         return response.state == hold_pb2.Holdstate.CANCELED
@@ -245,7 +273,7 @@ class CLNNode:
         request = hold_pb2.HoldInvoiceSettleRequest(
             payment_hash=hashlib.sha256(bytes.fromhex(preimage)).digest()
         )
-        holdstub = hold_pb2_grpc.HoldStub(cls.hold_channel)
+        holdstub = hold_pb2_grpc.HoldStub(cls.get_hold_channel())
         response = holdstub.HoldInvoiceSettle(request)
 
         return response.state == hold_pb2.Holdstate.SETTLED
@@ -279,7 +307,7 @@ class CLNNode:
             cltv=cltv_expiry_blocks,
             preimage=preimage,  # preimage is actually optional in cln, as cln would generate one by default
         )
-        holdstub = hold_pb2_grpc.HoldStub(cls.hold_channel)
+        holdstub = hold_pb2_grpc.HoldStub(cls.get_hold_channel())
         response = holdstub.HoldInvoice(request)
 
         hold_payment["invoice"] = response.bolt11
@@ -304,7 +332,7 @@ class CLNNode:
         request = hold_pb2.HoldInvoiceLookupRequest(
             payment_hash=bytes.fromhex(lnpayment.payment_hash)
         )
-        holdstub = hold_pb2_grpc.HoldStub(cls.hold_channel)
+        holdstub = hold_pb2_grpc.HoldStub(cls.get_hold_channel())
         response = holdstub.HoldInvoiceLookup(request)
 
         # Will fail if 'empty result for listdatastore_state' or 'Invoice dropped from internal state unexpectedly'. Happens if invoice expiry
@@ -345,7 +373,7 @@ class CLNNode:
             request = hold_pb2.HoldInvoiceLookupRequest(
                 payment_hash=bytes.fromhex(lnpayment.payment_hash)
             )
-            holdstub = hold_pb2_grpc.HoldStub(cls.hold_channel)
+            holdstub = hold_pb2_grpc.HoldStub(cls.get_hold_channel())
             response = holdstub.HoldInvoiceLookup(request)
 
             status = cln_response_state_to_lnpayment_status[response.state]
@@ -369,7 +397,7 @@ class CLNNode:
                     payment_hash=bytes.fromhex(lnpayment.payment_hash)
                 )
                 try:
-                    nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+                    nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
                     response2 = nodestub.ListInvoices(request2).invoices
 
                     if (
@@ -509,7 +537,7 @@ class CLNNode:
         )
 
         try:
-            nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+            nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
             response = nodestub.Pay(request)
 
             if response.status == node_pb2.PayResponse.PayStatus.COMPLETE:
@@ -568,7 +596,7 @@ class CLNNode:
             )
             while True:
                 try:
-                    nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+                    nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
                     response_listpays = nodestub.ListPays(request_listpays)
                 except Exception as e:
                     print(str(e))
@@ -591,7 +619,7 @@ class CLNNode:
                 lnpayment.save(update_fields=["in_flight", "status"])
 
                 order.update_status(Order.Status.PAY)
-                nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+                nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
                 response = nodestub.Pay(request)
 
                 if response.status == node_pb2.PayResponse.PayStatus.PENDING:
@@ -787,10 +815,10 @@ class CLNNode:
                     )
                 )
                 if sign:
-                    nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+                    nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
                     self_pubkey = nodestub.Getinfo(node_pb2.GetinfoRequest()).id
                     timestamp = struct.pack(">i", int(time.time()))
-                    nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+                    nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
                     signature = nodestub.SignMessage(
                         node_pb2.SignmessageRequest(
                             message=(
@@ -822,7 +850,7 @@ class CLNNode:
                 retry_for=timeout,
                 amount_msat=primitives__pb2.Amount(msat=num_satoshis * 1000),
             )
-            nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+            nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
             response = nodestub.KeySend(request)
 
             keysend_payment["preimage"] = response.payment_preimage.hex()
@@ -832,7 +860,7 @@ class CLNNode:
                 payment_hash=response.payment_hash, timeout=timeout
             )
             try:
-                nodestub = node_pb2_grpc.NodeStub(cls.node_channel)
+                nodestub = node_pb2_grpc.NodeStub(cls.get_node_channel())
                 waitresp = nodestub.WaitSendPay(waitreq)
                 keysend_payment["fee"] = (
                     float(waitresp.amount_sent_msat.msat - waitresp.amount_msat.msat)
@@ -866,7 +894,7 @@ class CLNNode:
             payment_hash=bytes.fromhex(payment_hash)
         )
         try:
-            holdstub = hold_pb2_grpc.HoldStub(cls.hold_channel)
+            holdstub = hold_pb2_grpc.HoldStub(cls.get_hold_channel())
             response = holdstub.HoldInvoiceLookup(request)
         except Exception as e:
             if "Timed out" in str(e):

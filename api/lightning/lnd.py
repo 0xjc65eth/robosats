@@ -60,14 +60,33 @@ def log(name, request, response):
 
 class LNDNode:
     os.environ["GRPC_SSL_CIPHER_SUITES"] = "HIGH+ECDSA"
+    _channel = None
+    _channel_pid = None
+    _combined_creds = None
+    _combined_creds_pid = None
 
     def metadata_callback(context, callback):
         callback([("macaroon", MACAROON.hex())], None)
 
-    ssl_creds = grpc.ssl_channel_credentials(CERT)
-    auth_creds = grpc.metadata_call_credentials(metadata_callback)
-    combined_creds = grpc.composite_channel_credentials(ssl_creds, auth_creds)
-    channel = grpc.secure_channel(LND_GRPC_HOST, combined_creds)
+    @classmethod
+    def get_credentials(cls):
+        pid = os.getpid()
+        if cls._combined_creds is None or cls._combined_creds_pid != pid:
+            ssl_creds = grpc.ssl_channel_credentials(CERT)
+            auth_creds = grpc.metadata_call_credentials(cls.metadata_callback)
+            cls._combined_creds = grpc.composite_channel_credentials(
+                ssl_creds, auth_creds
+            )
+            cls._combined_creds_pid = pid
+        return cls._combined_creds
+
+    @classmethod
+    def get_channel(cls):
+        pid = os.getpid()
+        if cls._channel is None or cls._channel_pid != pid:
+            cls._channel = grpc.secure_channel(LND_GRPC_HOST, cls.get_credentials())
+            cls._channel_pid = pid
+        return cls._channel
 
     payment_failure_context = {
         0: "Payment isn't failed (yet)",
@@ -82,7 +101,7 @@ class LNDNode:
     def get_version(cls):
         try:
             request = verrpc_pb2.VersionRequest()
-            verstub = verrpc_pb2_grpc.VersionerStub(cls.channel)
+            verstub = verrpc_pb2_grpc.VersionerStub(cls.get_channel())
             response = verstub.GetVersion(request)
             log("verstub.GetVersion", request, response)
             return "v" + response.version
@@ -93,7 +112,7 @@ class LNDNode:
     @classmethod
     def decode_payreq(cls, invoice):
         """Decodes a lightning payment request (invoice)"""
-        lightningstub = lightning_pb2_grpc.LightningStub(cls.channel)
+        lightningstub = lightning_pb2_grpc.LightningStub(cls.get_channel())
         request = lightning_pb2.PayReqString(pay_req=invoice)
         response = lightningstub.DecodePayReq(request)
         log("lightning_pb2_grpc.DecodePayReq", request, response)
@@ -102,7 +121,7 @@ class LNDNode:
     @classmethod
     def estimate_fee(cls, amount_sats, target_conf=2, min_confs=1):
         """Returns estimated fee for onchain payouts"""
-        lightningstub = lightning_pb2_grpc.LightningStub(cls.channel)
+        lightningstub = lightning_pb2_grpc.LightningStub(cls.get_channel())
         request = lightning_pb2.GetInfoRequest()
         response = lightningstub.GetInfo(request)
 
@@ -120,7 +139,7 @@ class LNDNode:
             spend_unconfirmed=False,
         )
 
-        lightningstub = lightning_pb2_grpc.LightningStub(cls.channel)
+        lightningstub = lightning_pb2_grpc.LightningStub(cls.get_channel())
         response = lightningstub.EstimateFee(request)
         log("lightning_pb2_grpc.EstimateFee", request, response)
 
@@ -135,7 +154,7 @@ class LNDNode:
     @classmethod
     def wallet_balance(cls):
         """Returns onchain balance"""
-        lightningstub = lightning_pb2_grpc.LightningStub(cls.channel)
+        lightningstub = lightning_pb2_grpc.LightningStub(cls.get_channel())
         request = lightning_pb2.WalletBalanceRequest()
         response = lightningstub.WalletBalance(request)
         log("lightning_pb2_grpc.WalletBalance", request, response)
@@ -152,7 +171,7 @@ class LNDNode:
     @classmethod
     def channel_balance(cls):
         """Returns channels balance"""
-        lightningstub = lightning_pb2_grpc.LightningStub(cls.channel)
+        lightningstub = lightning_pb2_grpc.LightningStub(cls.get_channel())
         request = lightning_pb2.ChannelBalanceRequest()
         response = lightningstub.ChannelBalance(request)
         log("lightning_pb2_grpc.ChannelBalance", request, response)
@@ -190,7 +209,7 @@ class LNDNode:
             # Changing the state to "MEMPO" should be atomic with SendCoins.
             onchainpayment.status = on_mempool_code
             onchainpayment.save(update_fields=["status"])
-            lightningstub = lightning_pb2_grpc.LightningStub(cls.channel)
+            lightningstub = lightning_pb2_grpc.LightningStub(cls.get_channel())
             response = lightningstub.SendCoins(request)
             log("lightning_pb2_grpc.SendCoins", request, response)
 
@@ -217,7 +236,7 @@ class LNDNode:
         request = invoices_pb2.CancelInvoiceMsg(
             payment_hash=bytes.fromhex(payment_hash)
         )
-        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.channel)
+        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.get_channel())
         response = invoicesstub.CancelInvoice(request)
         log("invoices_pb2_grpc.CancelInvoice", request, response)
         # Fix this: tricky because canceling sucessfully an invoice has no response. TODO
@@ -227,7 +246,7 @@ class LNDNode:
     def settle_hold_invoice(cls, preimage):
         """settles a hold invoice"""
         request = invoices_pb2.SettleInvoiceMsg(preimage=bytes.fromhex(preimage))
-        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.channel)
+        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.get_channel())
         response = invoicesstub.SettleInvoice(request)
         log("invoices_pb2_grpc.SettleInvoice", request, response)
         # Fix this: tricky because settling sucessfully an invoice has None response. TODO
@@ -261,7 +280,7 @@ class LNDNode:
             ),  # actual expiry is padded by 50%, if tight, wrong client system clock will say invoice is expired.
             cltv_expiry=cltv_expiry_blocks,
         )
-        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.channel)
+        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.get_channel())
         response = invoicesstub.AddHoldInvoice(request)
         log("invoices_pb2_grpc.AddHoldInvoice", request, response)
 
@@ -287,7 +306,7 @@ class LNDNode:
         request = invoices_pb2.LookupInvoiceMsg(
             payment_hash=bytes.fromhex(lnpayment.payment_hash)
         )
-        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.channel)
+        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.get_channel())
         response = invoicesstub.LookupInvoiceV2(request)
         log("invoices_pb2_grpc.LookupInvoiceV2", request, response)
 
@@ -331,7 +350,7 @@ class LNDNode:
             request = invoices_pb2.LookupInvoiceMsg(
                 payment_hash=bytes.fromhex(lnpayment.payment_hash)
             )
-            invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.channel)
+            invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.get_channel())
             response = invoicesstub.LookupInvoiceV2(request)
             log("invoices_pb2_grpc.LookupInvoiceV2", request, response)
 
@@ -365,7 +384,7 @@ class LNDNode:
     # UNUSED
     # @classmethod
     # def resetmc(cls):
-    #     routerstub = router_pb2_grpc.RouterStub(cls.channel)
+    #     routerstub = router_pb2_grpc.RouterStub(cls.get_channel())
     #     request = router_pb2.ResetMissionControlRequest()
     #     _ = routerstub.ResetMissionControl(request)
     #     return True
@@ -481,7 +500,7 @@ class LNDNode:
             amp=True,
         )
 
-        routerstub = router_pb2_grpc.RouterStub(cls.channel)
+        routerstub = router_pb2_grpc.RouterStub(cls.get_channel())
         for response in routerstub.SendPaymentV2(request):
             log("router_pb2_grpc.SendPaymentV2", request, response)
             if (
@@ -639,7 +658,7 @@ class LNDNode:
                 return results
 
         try:
-            routerstub = router_pb2_grpc.RouterStub(cls.channel)
+            routerstub = router_pb2_grpc.RouterStub(cls.get_channel())
             for response in routerstub.SendPaymentV2(request):
                 log("router_pb2_grpc.SendPaymentV2", request, response)
                 handle_response(response)
@@ -653,7 +672,7 @@ class LNDNode:
                         payment_hash=bytes.fromhex(hash)
                     )
 
-                    routerstub = router_pb2_grpc.RouterStub(cls.channel)
+                    routerstub = router_pb2_grpc.RouterStub(cls.get_channel())
                     for response in routerstub.TrackPaymentV2(request):
                         log("router_pb2_grpc.TrackPaymentV2", request, response)
                         handle_response(response, was_in_transit=True)
@@ -694,7 +713,7 @@ class LNDNode:
                     payment_hash=bytes.fromhex(hash)
                 )
 
-                routerstub = router_pb2_grpc.RouterStub(cls.channel)
+                routerstub = router_pb2_grpc.RouterStub(cls.get_channel())
                 for response in routerstub.TrackPaymentV2(request):
                     log("router_pb2_grpc.TrackPaymentV2", request, response)
                     handle_response(response, was_in_transit=True)
@@ -706,7 +725,7 @@ class LNDNode:
                     payment_hash=bytes.fromhex(hash)
                 )
 
-                routerstub = router_pb2_grpc.RouterStub(cls.channel)
+                routerstub = router_pb2_grpc.RouterStub(cls.get_channel())
                 for response in routerstub.TrackPaymentV2(request):
                     log("router_pb2_grpc.TrackPaymentV2", request, response)
                     handle_response(response)
@@ -743,12 +762,12 @@ class LNDNode:
                     (34349334, bytes.fromhex(msg.encode("utf-8").hex()))
                 )
                 if sign:
-                    lightningstub = lightning_pb2_grpc.LightningStub(cls.channel)
+                    lightningstub = lightning_pb2_grpc.LightningStub(cls.get_channel())
                     self_pubkey = lightningstub.GetInfo(
                         lightning_pb2.GetInfoRequest()
                     ).identity_pubkey
                     timestamp = struct.pack(">i", int(time.time()))
-                    signerstub = signer_pb2_grpc.SignerStub(cls.channel)
+                    signerstub = signer_pb2_grpc.SignerStub(cls.get_channel())
                     signature = signerstub.SignMessage(
                         signer_pb2.SignMessageReq(
                             msg=(
@@ -773,7 +792,7 @@ class LNDNode:
                 payment_hash=bytes.fromhex(hashed_secret),
                 allow_self_payment=ALLOW_SELF_KEYSEND,
             )
-            routerstub = router_pb2_grpc.RouterStub(cls.channel)
+            routerstub = router_pb2_grpc.RouterStub(cls.get_channel())
             for response in routerstub.SendPaymentV2(request):
                 log("router_pb2_grpc.SendPaymentV2", request, response)
                 if response.status == lightning_pb2.Payment.PaymentStatus.IN_FLIGHT:
@@ -800,7 +819,7 @@ class LNDNode:
         request = invoices_pb2.LookupInvoiceMsg(
             payment_hash=bytes.fromhex(payment_hash)
         )
-        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.channel)
+        invoicesstub = invoices_pb2_grpc.InvoicesStub(cls.get_channel())
         response = invoicesstub.LookupInvoiceV2(request)
         log("invoices_pb2_grpc.LookupInvoiceV2", request, response)
 
